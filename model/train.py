@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -11,7 +12,6 @@ from typing import Any
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -88,49 +88,151 @@ def transform_dataset_bundle(bundle: dict[str, Any], *, feature_transform: dict[
     sizes = {name: int(s["features"].shape[0]) for name, s in splits.items()}
     return {**bundle, "splits": splits, "sizes": sizes}
 
+
+class _TensorBatchLoader:
+    """Vectorized tensor batcher that avoids per-sample DataLoader overhead.
+
+    When running on CUDA and sufficient VRAM is available, tensors are preloaded
+    once onto the GPU so each epoch performs zero host-to-device transfers.
+    """
+
+    def __init__(
+        self,
+        features: torch.Tensor,
+        targets: torch.Tensor,
+        *,
+        batch_size: int,
+        shuffle: bool,
+        device: torch.device,
+        preload_to_device: bool = True,
+    ) -> None:
+        self.batch_size = int(batch_size)
+        self.shuffle = bool(shuffle)
+        self.device = device
+        self.n_samples = int(features.shape[0])
+        self.on_device = False
+
+        if preload_to_device and device.type == "cuda":
+            needed_bytes = (
+                features.numel() * features.element_size()
+                + targets.numel() * targets.element_size()
+            )
+            try:
+                free_bytes, _ = torch.cuda.mem_get_info(device)
+                if needed_bytes < int(free_bytes * 0.70):
+                    features = features.to(device)
+                    targets = targets.to(device)
+                    self.on_device = True
+            except RuntimeError:
+                self.on_device = False
+
+        if not self.on_device and device.type == "cuda":
+            features = features.pin_memory()
+            targets = targets.pin_memory()
+
+        self.features = features.contiguous()
+        self.targets = targets.contiguous()
+
+    def __len__(self) -> int:
+        return (self.n_samples + self.batch_size - 1) // self.batch_size
+
+    @property
+    def dataset_size(self) -> int:
+        return self.n_samples
+
+    def __iter__(self):
+        n = self.n_samples
+        bs = self.batch_size
+        x = self.features
+        y = self.targets
+
+        if not self.shuffle:
+            for start in range(0, n, bs):
+                end = min(start + bs, n)
+                yield x[start:end], y[start:end]
+            return
+
+        perm = torch.randperm(n, device=x.device)
+        use_presort = False
+        if self.on_device and self.device.type == "cuda":
+            needed_bytes = (
+                x.numel() * x.element_size()
+                + y.numel() * y.element_size()
+            )
+            free_bytes, _ = torch.cuda.mem_get_info(self.device)
+            use_presort = needed_bytes < int(free_bytes * 0.65)
+        elif not self.on_device:
+            use_presort = True
+
+        if use_presort:
+            x_shuf = x[perm]
+            y_shuf = y[perm]
+            for start in range(0, n, bs):
+                end = min(start + bs, n)
+                yield x_shuf[start:end], y_shuf[start:end]
+        else:
+            for start in range(0, n, bs):
+                idx = perm[start:min(start + bs, n)]
+                yield x[idx], y[idx]
+
+
+def _loader_dataset_size(dataloader) -> int:
+    size = getattr(dataloader, "dataset_size", None)
+    return int(size) if size is not None else len(dataloader.dataset)
+
+
 def train_loop(dataloader, model, criterion, optimizer, device, scaler):
     model.train()
     total_loss = torch.zeros((), device=device, dtype=torch.float32)
     amp_enabled = scaler.is_enabled()
+    on_device = bool(getattr(dataloader, "on_device", False))
     non_blocking = device.type == "cuda"
 
     for features, targets in dataloader:
-        features = features.to(device, non_blocking=non_blocking)
-        targets = targets.to(device, non_blocking=non_blocking)
+        if not on_device:
+            features = features.to(device, non_blocking=non_blocking)
+            targets = targets.to(device, non_blocking=non_blocking)
         optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
-            predictions = model(features)
-            loss = criterion(predictions, targets)
-
         if amp_enabled:
+            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=True):
+                predictions = model(features)
+                loss = criterion(predictions, targets)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
         else:
+            predictions = model(features)
+            loss = criterion(predictions, targets)
             loss.backward()
             optimizer.step()
 
         # Weight by sample count so a short final batch is counted correctly.
         total_loss += loss.detach().float() * len(features)
 
-    return (total_loss / len(dataloader.dataset)).item()
+    return (total_loss / _loader_dataset_size(dataloader)).item()
 
 
 def val_loop(dataloader, model, criterion, device, amp_enabled):
     model.eval()
     total_loss = torch.zeros((), device=device, dtype=torch.float32)
+    on_device = bool(getattr(dataloader, "on_device", False))
     non_blocking = device.type == "cuda"
 
     with torch.no_grad():
         for features, targets in dataloader:
-            features = features.to(device, non_blocking=non_blocking)
-            targets = targets.to(device, non_blocking=non_blocking)
-            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+            if not on_device:
+                features = features.to(device, non_blocking=non_blocking)
+                targets = targets.to(device, non_blocking=non_blocking)
+            if amp_enabled:
+                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=True):
+                    predictions = model(features)
+                    loss = criterion(predictions, targets)
+            else:
                 predictions = model(features)
                 loss = criterion(predictions, targets)
             total_loss += loss.float() * len(features)
 
-    return (total_loss / len(dataloader.dataset)).item()
+    return (total_loss / _loader_dataset_size(dataloader)).item()
 
 
 # ── Human-readable run summary
@@ -202,10 +304,12 @@ def setup_device(args: argparse.Namespace) -> torch.device:
         else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     )
     if device.type == "cuda":
-        torch.set_float32_matmul_precision("high")
+        # Use true IEEE FP32 for small-target curvature regression; the 4x128 MLP
+        # is launch-bound rather than compute-bound on modern GPUs.
+        torch.set_float32_matmul_precision("highest")
         torch.backends.cudnn.benchmark = True
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
     return device
 
 def load_and_transform_dataset(
@@ -262,9 +366,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed",        type=int,   default=mlp.seed)
     # infrastructure
     p.add_argument("--num-workers",       type=int, default=mlp.num_workers,
-                   help="Number of DataLoader worker processes for data loading/transfer.")
+                   help="Retained for CLI compatibility (vectorized tensor batching does not spawn worker processes).")
     p.add_argument("--phase-log-path",    default="")
-    p.add_argument("--disable-amp",       action="store_true")
+    p.add_argument("--enable-amp",        action="store_true",
+                   help="Opt-in FP16 automatic mixed precision on CUDA (disabled by default for pure FP32 accuracy).")
+    p.add_argument("--disable-amp",       action="store_true",
+                   help="Disable FP16 AMP (default behavior; retained for CLI compatibility).")
+    p.add_argument("--no-gpu-preload",    action="store_true",
+                   help="Keep dataset tensors on CPU instead of preloading into CUDA VRAM.")
     p.add_argument("--disable-compile",   action="store_true")
     p.add_argument("--compile-mode",      default=mlp.compile_mode,
                    choices=["none", "default", "reduce-overhead", "max-autotune"],
@@ -303,6 +412,8 @@ def main() -> None:
         raw_feature_dim=int(feature_transform["raw_feature_dim"]),
     )
     torch.manual_seed(train_config.seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(train_config.seed)
 
     if model_type == "mlp":
         model = HKappaStencilNet(train_config).to(device)
@@ -311,7 +422,7 @@ def main() -> None:
     checkpoint_model = model
     checkpoint_path = train_config.output_model_path.resolve()
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
-    amp_enabled      = device.type == "cuda" and not args.disable_amp
+    amp_enabled      = device.type == "cuda" and args.enable_amp and not args.disable_amp
     compile_mode     = args.compile_mode if not args.disable_compile else "none"
     compile_enabled = device.type == "cuda" and compile_mode != "none"
     model = (
@@ -334,28 +445,28 @@ def main() -> None:
 
     train_split = transformed_bundle["splits"]["train"]
     val_split = transformed_bundle["splits"]["val"]
-    train_dataset = TensorDataset(
-        torch.as_tensor(train_split["features"], dtype=torch.float32),
-        torch.as_tensor(train_split["hkappa_target"], dtype=torch.float32),
-    )
-    val_dataset = TensorDataset(
-        torch.as_tensor(val_split["features"], dtype=torch.float32),
-        torch.as_tensor(val_split["hkappa_target"], dtype=torch.float32),
-    )
     batch_size = train_config.batch_size
+    val_batch_size = max(batch_size, 16384)
     num_workers = train_config.num_workers
     if num_workers < 0:
         raise ValueError(f"--num-workers must be >= 0, got {num_workers}.")
-    pin_memory = device.type == "cuda"
-    loader_kwargs: dict[str, Any] = {
-        "batch_size": batch_size,
-        "num_workers": num_workers,
-        "pin_memory": pin_memory,
-    }
-    if num_workers > 0:
-        loader_kwargs["persistent_workers"] = True
-    train_loader = DataLoader(train_dataset, shuffle=True, **loader_kwargs)
-    val_loader = DataLoader(val_dataset, shuffle=False, **loader_kwargs)
+    preload_to_device = device.type == "cuda" and not args.no_gpu_preload
+    train_loader = _TensorBatchLoader(
+        torch.as_tensor(train_split["features"], dtype=torch.float32),
+        torch.as_tensor(train_split["hkappa_target"], dtype=torch.float32),
+        batch_size=batch_size,
+        shuffle=True,
+        device=device,
+        preload_to_device=preload_to_device,
+    )
+    val_loader = _TensorBatchLoader(
+        torch.as_tensor(val_split["features"], dtype=torch.float32),
+        torch.as_tensor(val_split["hkappa_target"], dtype=torch.float32),
+        batch_size=val_batch_size,
+        shuffle=False,
+        device=device,
+        preload_to_device=preload_to_device,
+    )
 
     if train_config.loss_fn == "mse":
         criterion = nn.MSELoss()
@@ -366,16 +477,23 @@ def main() -> None:
 
     lr = train_config.lr
     l2_reg = train_config.l2_reg
-    if train_config.optimizer_type == "adam":
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=l2_reg)
-    elif train_config.optimizer_type == "adamw":
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=l2_reg)
+    use_fused = False
+    if train_config.optimizer_type in ("adam", "adamw"):
+        opt_cls = torch.optim.Adam if train_config.optimizer_type == "adam" else torch.optim.AdamW
+        use_fused = device.type == "cuda" and "fused" in inspect.signature(opt_cls.__init__).parameters
+        opt_kwargs: dict[str, Any] = {"lr": lr, "weight_decay": l2_reg}
+        if use_fused:
+            opt_kwargs["fused"] = True
+        optimizer = opt_cls(model.parameters(), **opt_kwargs)
     else:
         optimizer = torch.optim.SGD(model.parameters(), lr=lr, weight_decay=l2_reg, momentum=0.9)
 
     print(f"Dataset:    {dataset_path.resolve()}")
     print(f"Model:      {model_type}  params={parameter_count}")
-    print(f"Device:     {device}  AMP={amp_enabled}  compile={compile_enabled}({compile_mode})  workers={num_workers}  pin_memory={pin_memory}")
+    print(
+        f"Device:     {device}  AMP={amp_enabled}  compile={compile_enabled}({compile_mode})  "
+        f"gpu_preload={train_loader.on_device}  fused_opt={use_fused}  val_bs={val_batch_size}"
+    )
     print(f"Optimizer:  {train_config.optimizer_type}  lr={train_config.lr}  wd={train_config.l2_reg}")
     print(f"Loss fn:    {train_config.loss_fn}")
     print(f"Norm CSV:   {saved_norm_path.resolve()}")
@@ -387,8 +505,9 @@ def main() -> None:
                      val_size=int(transformed_bundle["sizes"]["val"]),
                      test_size=int(transformed_bundle["sizes"].get("test", 0)),
                      batch_size=int(train_config.batch_size),
-                     num_workers=int(num_workers),
-                     pin_memory=bool(pin_memory),
+                     val_batch_size=int(val_batch_size),
+                     gpu_preload=bool(train_loader.on_device),
+                     fused_optimizer=bool(use_fused),
                      amp_enabled=bool(amp_enabled), compile_enabled=bool(compile_enabled))
     # SwanLab  (optional)
     swanlab_run = None
@@ -425,13 +544,13 @@ def main() -> None:
         train_loss = train_loop(train_loader, model, criterion, optimizer, device, scaler)
         if train_config.profile_cuda_timing and device.type == "cuda":
             torch.cuda.synchronize(device)
-        emit_phase_event(phase_log_path, "train_epoch_end", epoch=epoch, sample_count=len(train_dataset))
+        emit_phase_event(phase_log_path, "train_epoch_end", epoch=epoch, sample_count=train_loader.dataset_size)
 
         emit_phase_event(phase_log_path, "val_epoch_begin", epoch=epoch)
         val_loss = val_loop(val_loader, model, criterion, device, amp_enabled)
         if train_config.profile_cuda_timing and device.type == "cuda":
             torch.cuda.synchronize(device)
-        emit_phase_event(phase_log_path, "val_epoch_end", epoch=epoch, sample_count=len(val_dataset))
+        emit_phase_event(phase_log_path, "val_epoch_end", epoch=epoch, sample_count=val_loader.dataset_size)
 
         history["train_hk"].append(train_loss)
         history["val_hk"].append(val_loss)
